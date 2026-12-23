@@ -7,6 +7,7 @@ import com.intellij.ide.util.treeView.NodeDescriptor;
 import com.intellij.ide.util.treeView.TreeState;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.diagnostic.Logger;
+import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.ActionCallback;
 import com.intellij.openapi.util.Disposer;
@@ -17,6 +18,7 @@ import com.intellij.ui.tree.AsyncTreeModel;
 import com.intellij.ui.tree.RestoreSelectionListener;
 import com.intellij.ui.tree.StructureTreeModel;
 import com.intellij.ui.tree.TreeCollector;
+import com.intellij.ui.tree.TreeModelUpdateRequest;
 import com.intellij.ui.tree.TreeVisitor;
 import com.intellij.ui.tree.project.ProjectFileNode;
 import com.intellij.ui.tree.project.ProjectFileNodeUpdater;
@@ -30,6 +32,7 @@ import javax.swing.JTree;
 import javax.swing.tree.TreePath;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -38,8 +41,13 @@ import java.util.concurrent.CompletableFuture;
 public final class AsyncProjectViewSupport extends ProjectViewPaneSupport {
   private static final Logger LOG = Logger.getInstance(AsyncProjectViewSupport.class);
   private final @NotNull Project project;
-  private final StructureTreeModel myStructureTreeModel;
+  private final StructureTreeModel<AbstractTreeStructure> myStructureTreeModel;
   private final AsyncTreeModel myAsyncTreeModel;
+
+  // EDT only. A status change during a pass may affect nodes we have already visited.
+  private @Nullable PresentationUpdate myPresentationUpdate;
+  private @Nullable ProjectViewUpdateCause myPendingPresentationUpdate;
+  private boolean mySmartRetryScheduled;
 
   public AsyncProjectViewSupport(@NotNull Disposable parent,
                           @NotNull Project project,
@@ -48,6 +56,10 @@ public final class AsyncProjectViewSupport extends ProjectViewPaneSupport {
     this.project = project;
     myStructureTreeModel = new StructureTreeModel<>(structure, comparator, parent);
     myAsyncTreeModel = new AsyncTreeModel(myStructureTreeModel, parent);
+    Disposer.register(myAsyncTreeModel, () -> {
+      if (myPresentationUpdate != null) myPresentationUpdate.request.finished();
+      myPresentationUpdate = null;
+    });
     myNodeUpdater = new ProjectFileNodeUpdater(project, myStructureTreeModel.getInvoker()) {
       @Override
       protected void updateStructure(boolean fromRoot, @NotNull Set<? extends VirtualFile> updatedFiles) {
@@ -167,6 +179,64 @@ public final class AsyncProjectViewSupport extends ProjectViewPaneSupport {
     if (onDone != null) {
       future.thenRun(() -> myAsyncTreeModel.onValidThread(onDone));
     }
+  }
+
+  @Override
+  protected void updateAllPresentations(@NotNull ProjectViewUpdateCause cause) {
+    if (myPresentationUpdate != null) {
+      myPendingPresentationUpdate = cause;
+      return;
+    }
+    myPresentationUpdate = new PresentationUpdate(cause, false);
+    myPresentationUpdate.updateNextBatch();
+  }
+
+  private final class PresentationUpdate {
+    private static final int BATCH_SIZE = 256;
+    private final Iterator<List<Object>> batches = myAsyncTreeModel.loadedNodes().split(BATCH_SIZE, false).iterator();
+    private final TreeModelUpdateRequest request;
+    private final ProjectViewUpdateCause cause;
+    private final boolean retry;
+    private boolean indexNotReady;
+
+    private PresentationUpdate(@NotNull ProjectViewUpdateCause cause, boolean retry) {
+      this.cause = cause;
+      this.retry = retry;
+      request = ProjectViewPerformanceMonitor.getInstance(project).beginUpdateAll(List.of(cause));
+    }
+
+    private void updateNextBatch() {
+      if (batches.hasNext()) {
+        // Return to the EDT between batches so that tree events cannot pile up behind a slow UI.
+        myStructureTreeModel.updatePresentations(batches.next(), request).onProcessed(skipped -> myAsyncTreeModel.onValidThread(() -> {
+          indexNotReady |= Boolean.TRUE.equals(skipped);
+          updateNextBatch();
+        }));
+        return;
+      }
+      request.finished();
+      myPresentationUpdate = null;
+      if (myPendingPresentationUpdate != null) {
+        var pending = myPendingPresentationUpdate;
+        myPendingPresentationUpdate = null;
+        updateAllPresentations(pending);
+      }
+      else if (indexNotReady && !retry) {
+        retryWhenSmart(cause);
+      }
+    }
+  }
+
+  private void retryWhenSmart(@NotNull ProjectViewUpdateCause cause) {
+    if (mySmartRetryScheduled) return;
+    mySmartRetryScheduled = true;
+    DumbService.getInstance(project).runWhenSmart(() -> {
+      mySmartRetryScheduled = false;
+      if (myAsyncTreeModel.isDisposed() || myPresentationUpdate != null) return;
+      // Retry once even if indexing finished during the pass. A broken descriptor must not cause an endless refresh loop.
+      myPresentationUpdate = new PresentationUpdate(cause, true);
+      myPresentationUpdate.updateNextBatch();
+    });
   }
 
   @Override

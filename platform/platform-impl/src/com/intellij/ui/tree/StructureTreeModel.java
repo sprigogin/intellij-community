@@ -6,8 +6,10 @@ import com.intellij.ide.util.treeView.AbstractTreeStructure;
 import com.intellij.ide.util.treeView.NodeDescriptor;
 import com.intellij.ide.util.treeView.ValidateableNode;
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.diagnostic.ControlFlowException;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.project.IndexNotReadyException;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.ui.treeStructure.CachingTreePath;
 import com.intellij.util.concurrency.Invoker;
@@ -37,11 +39,13 @@ import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.enumeration;
@@ -286,6 +290,42 @@ public class StructureTreeModel<Structure extends AbstractTreeStructure>
 
   public final @NotNull CompletableFuture<TreePath> invalidateAsync(@NotNull Object element, boolean structure) {
     return onValidThread(element, node -> invalidateInternal(node, structure));
+  }
+
+  /**
+   * Refreshes a batch of loaded nodes in one read action.
+   * @return true if some presentations could not be updated because indices were unavailable
+   */
+  @ApiStatus.Internal
+  public final @NotNull Promise<Boolean> updatePresentations(@NotNull List<?> nodes, @NotNull TreeModelUpdateRequest request) {
+    return invoker.computeLater(new Supplier<Boolean>() {
+      // The invoker restarts cancelled read actions. Resume at the interrupted node.
+      private int index;
+      private int updated;
+      private boolean indexNotReady;
+
+      @Override
+      public Boolean get() {
+        for (; index < nodes.size() && !disposed; index++) {
+          ProgressManager.checkCanceled();
+          if (!(nodes.get(index) instanceof Node node) || isNodeRemoved(node)) continue;
+          try {
+            invalidateInternal(node, false);
+            updated++;
+          }
+          catch (IndexNotReadyException e) {
+            // Let the caller retry after indexing rather than restarting the batch at this node.
+            indexNotReady = true;
+          }
+          catch (RuntimeException e) {
+            if (e instanceof CancellationException || e instanceof ControlFlowException) throw e;
+            LOG.warn("Failed to update a tree node presentation", e);
+          }
+        }
+        if (!disposed) request.nodesLoaded(updated);
+        return indexNotReady;
+      }
+    });
   }
 
   private @Nullable TreePath invalidateInternal(@Nullable Node node, boolean structure) {

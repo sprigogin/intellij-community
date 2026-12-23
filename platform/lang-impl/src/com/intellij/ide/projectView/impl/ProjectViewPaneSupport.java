@@ -151,8 +151,7 @@ public abstract class ProjectViewPaneSupport {
     if (visitor != null) acceptAndUpdate(visitor, structure ? null : list, structure ? list : null, causes);
   }
 
-  @SuppressWarnings("SameParameterValue") // really, one value now, maybe we'll need more later
-  private void updateAllPresentations(@NotNull ProjectViewUpdateCause cause) {
+  protected void updateAllPresentations(@NotNull ProjectViewUpdateCause cause) {
     SmartList<TreePath> list = new SmartList<>();
     acceptAndUpdate(new TreeVisitor() {
       @Override
